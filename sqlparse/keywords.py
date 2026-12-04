@@ -7,6 +7,7 @@
 # the BSD License: https://opensource.org/licenses/BSD-3-Clause
 
 import re
+import threading
 
 from sqlparse import tokens
 
@@ -67,10 +68,9 @@ SQL_REGEX = {
         (r'(?![_A-ZÀ-Ü])-?(\d+(\.\d*)|\.\d+)(?![_A-ZÀ-Ü])',
          tokens.Number.Float),
         (r'(?![_A-ZÀ-Ü])-?\d+(?![_A-ZÀ-Ü])', tokens.Number.Integer),
-        (r"'(''|\\\\|\\'|[^'])*'", tokens.String.Single),
+        (r"'(?:''|\\[\s\S]|[^'\\])*'", tokens.String.Single),
         # not a real string literal in ANSI SQL:
-        (r'"(""|\\\\|\\"|[^"])*"', tokens.String.Symbol),
-        (r'(""|".*?[^\\]")', tokens.String.Symbol),
+        (r'"(?:""|\\[\s\S]|[^"\\])*"', tokens.String.Symbol),
         # sqlite names can be escaped with [square brackets]. left bracket
         # cannot be preceded by word character or a right bracket --
         # otherwise it's probably an array index
@@ -97,7 +97,52 @@ SQL_REGEX = {
     ]}
 
 FLAGS = re.IGNORECASE | re.UNICODE
-SQL_REGEX = [(re.compile(rx, FLAGS).match, tt) for rx, tt in SQL_REGEX['root']]
+
+
+class _QuotedLiteralMatch(object):
+    """Match a quoted literal at a position, in linear time over a text.
+
+    The quoted-literal regexes cannot backtrack exponentially (their
+    alternatives never overlap), but a failed attempt still scans to the end
+    of the text, and the lexer tries them at every quote it reaches: an
+    unterminated run of escaped quotes cost O(n^2). An attempt only fails by
+    reaching the end of the text, and only when every quote after its opener
+    was escaped by a backslash (a doubled quote lets the regex backtrack and
+    close there). So once an attempt fails, every later quote of the same
+    kind fails too, and is answered without scanning again.
+
+    This also makes the old fallback rule for double quotes,
+    ``(""|".*?[^\\]")``, dead: it was only tried after the rule above had
+    failed, and it can only match a quote that is not escaped by a
+    backslash. It is dropped, so it cannot rescan each line either.
+    """
+
+    def __init__(self, regex):
+        self._quote = regex[0]
+        # Named like a bound ``Pattern.match``, so code that reads
+        # ``SQL_REGEX`` entries through ``__self__.pattern`` still works.
+        self.__self__ = re.compile(regex, FLAGS)
+        self._match = self.__self__.match
+        self._state = threading.local()
+
+    def __call__(self, text, pos):
+        if text[pos:pos + 1] != self._quote:
+            return None
+        state = self._state
+        if getattr(state, 'text', None) is text and pos > state.failed_at:
+            return None
+        m = self._match(text, pos)
+        if m is None:
+            state.text, state.failed_at = text, pos
+        return m
+
+
+_QUOTED_LITERALS = (r"'(?:''|\\[\s\S]|[^'\\])*'", r'"(?:""|\\[\s\S]|[^"\\])*"')
+
+SQL_REGEX = [
+    (_QuotedLiteralMatch(rx) if rx in _QUOTED_LITERALS
+     else re.compile(rx, FLAGS).match, tt)
+    for rx, tt in SQL_REGEX['root']]
 
 KEYWORDS = {
     'ABORT': tokens.Keyword,
